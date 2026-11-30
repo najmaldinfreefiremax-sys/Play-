@@ -29,25 +29,77 @@ jobs:
         sed -i 's/"-DANDROID_ARM_NEON=TRUE",/"-DANDROID_ARM_NEON=TRUE", "-DPROFILE=ON",/' build_android/build.gradle
         sed -i "s/abiFilters 'armeabi-v7a', 'x86', 'x86_64', 'arm64-v8a'/abiFilters 'armeabi-v7a'/" build_android/build.gradle
         sed -i 's/minSdkVersion 21/minSdkVersion 21\n\t\tapplicationIdSuffix ".prof"/' build_android/build.gradle
+        sed -i 's|<string name="app_name">Play!</string>|<string name="app_name">Play Prof #${{ github.run_number }}</string>|' build_android/src/main/res/values/donottranslate.xml
         grep -n -E "PROFILE|abiFilters|applicationIdSuffix" build_android/build.gradle
-    - name: Add CDVD profiling zone
+        grep -n "app_name" build_android/src/main/res/values/donottranslate.xml
+    - name: Add profiling zones
       run: |
         python3 - <<'PY'
-        import re
-        p = "Source/iop/Iop_Cdvdman.cpp"
-        s = open(p, newline="").read()
-        def sub(old, new):
-            global s
-            assert s.count(old) == 1, "pattern not found exactly once: " + old
-            s = s.replace(old, new)
-        zone = '{ static auto cdvdZone = CProfiler::GetInstance().RegisterZone("CDVD"); CProfilerZone cdvdProfilerZone(cdvdZone); %s }'
-        sub('#include "Iop_Cdvdman.h"', '#include "Iop_Cdvdman.h"\n#include "../Profiler.h"')
-        a = 'fileSystem->ReadBlock(startSector + i, buffer);'
-        sub(a, zone % a)
-        b = 'fileSystem->ReadBlock(m_streamPos, m_ram + (bufPtr + (i * 0x800)));'
-        sub(b, zone % b)
-        open(p, "w", newline="").write(s)
-        print("patched OK")
+        def load(p):
+            s = open(p, "rb").read().decode("utf-8")
+            crlf = "\r\n" in s
+            return s.replace("\r\n", "\n"), crlf
+
+        def patch(p, pairs):
+            s, crlf = load(p)
+            for old, new in pairs:
+                assert s.count(old) == 1, p + ": pattern not found exactly once: " + old
+                s = s.replace(old, new)
+            if crlf:
+                s = s.replace("\n", "\r\n")
+            open(p, "wb").write(s.encode("utf-8"))
+            print("patched", p)
+
+        GUARD = "\tif(std::this_thread::get_id() != m_workThreadId) return;\n"
+        patch("Source/Profiler.h", [
+            ("#ifndef NDEBUG\n\tstd::thread::id m_workThreadId;\n#endif\n", "\tstd::thread::id m_workThreadId;\n"),
+        ])
+        patch("Source/Profiler.cpp", [
+            ("#ifndef NDEBUG\n\tm_workThreadId = std::this_thread::get_id();\n#endif\n", "\tm_workThreadId = std::this_thread::get_id();\n"),
+            ("void CProfiler::EnterZone(ZoneHandle zoneHandle)\n{\n\tassert(std::this_thread::get_id() == m_workThreadId);\n",
+             "void CProfiler::EnterZone(ZoneHandle zoneHandle)\n{\n" + GUARD),
+            ("void CProfiler::ExitZone()\n{\n\tCountCurrentZone();", "void CProfiler::ExitZone()\n{\n" + GUARD + "\tCountCurrentZone();"),
+        ])
+
+        zone = '{ static auto z = CProfiler::GetInstance().RegisterZone("%s"); CProfilerZone p(z); %s }'
+        INC = '#include "../Profiler.h"'
+        patch("Source/iop/Iop_Cdvdman.cpp", [
+            ('#include "Iop_Cdvdman.h"', '#include "Iop_Cdvdman.h"\n' + INC),
+            ("fileSystem->ReadBlock(startSector + i, buffer);",
+             zone % ("CDVD", "fileSystem->ReadBlock(startSector + i, buffer);")),
+            ("fileSystem->ReadBlock(m_streamPos, m_ram + (bufPtr + (i * 0x800)));",
+             zone % ("CDVD", "fileSystem->ReadBlock(m_streamPos, m_ram + (bufPtr + (i * 0x800)));")),
+        ])
+        patch("Source/iop/Iop_Ioman.cpp", [
+            ('#include "Iop_Ioman.h"', '#include "Iop_Ioman.h"\n' + INC),
+            ("result = static_cast<uint32>(stream->Read(buffer, size));",
+             zone % ("IOMAN_RD", "result = static_cast<uint32>(stream->Read(buffer, size));")),
+        ])
+        patch("Source/discimages/ChdImageStream.cpp", [
+            ('#include "ChdImageStream.h"', '#include "ChdImageStream.h"\n' + INC),
+            ("FRAMEWORK_MAYBE_UNUSED chd_error error = chd_read(",
+             'static auto chdZone = CProfiler::GetInstance().RegisterZone("CHD"); CProfilerZone chdProfilerZone(chdZone); FRAMEWORK_MAYBE_UNUSED chd_error error = chd_read('),
+        ])
+        patch("Source/ee/EeExecutor.cpp", [
+            ('#include "EeExecutor.h"', '#include "EeExecutor.h"\n' + INC),
+            ("static CEeExecutor* g_eeExecutor = nullptr;\n",
+             "static CEeExecutor* g_eeExecutor = nullptr;\nstatic CProfiler::ZoneHandle g_eeJitZone = 0;\nstatic CProfiler::ZoneHandle g_eeFaultZone = 0;\n"),
+            ("\tm_pageSize = framework_getpagesize();\n}",
+             "\tm_pageSize = framework_getpagesize();\n"
+             '\tg_eeJitZone = CProfiler::GetInstance().RegisterZone("EE_JIT");\n'
+             '\tg_eeFaultZone = CProfiler::GetInstance().RegisterZone("EE_FAULT");\n'
+             '\tCProfiler::GetInstance().RegisterZone("CDVD");\n'
+             '\tCProfiler::GetInstance().RegisterZone("CHD");\n'
+             '\tCProfiler::GetInstance().RegisterZone("IOMAN_RD");\n}'),
+            ("\tresult->Compile();\n\tif(isCacheableBlock)",
+             "\t{\n\t\tCProfilerZone jitProfilerZone(g_eeJitZone);\n\t\tresult->Compile();\n\t}\n\tif(isCacheableBlock)"),
+            ("\t\tClearActiveBlocksInRange(addr, addr + m_pageSize, true);",
+             "\t\t{\n\t\t\tCProfilerZone faultProfilerZone(g_eeFaultZone);\n\t\t\tClearActiveBlocksInRange(addr, addr + m_pageSize, true);\n\t\t}"),
+        ])
+        patch("build_android/src/main/res/layout/emulator.xml", [
+            ('android:typeface="monospace"', 'android:typeface="monospace"\n\t\t\t\tandroid:textSize="9sp"'),
+        ])
+        print("ALL PATCHED OK")
         PY
         git diff --stat
     - name: Build release APK
