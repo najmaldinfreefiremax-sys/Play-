@@ -51,7 +51,14 @@ jobs:
             print("patched", p)
 
         GUARD = "\tif(std::this_thread::get_id() != m_workThreadId) return;\n"
+        COUNTERS = (
+            "#pragma once\n"
+            "inline unsigned long long g_pcCompiled = 0, g_pcHits = 0, g_pcDups = 0, g_pcGuestInsns = 0;\n"
+            "inline unsigned long long g_pcInvCalls = 0, g_pcInvBytes = 0;\n"
+            "inline unsigned long long g_pcExecCalls = 0, g_pcDispatches = 0, g_pcCycles = 0;\n"
+        )
         patch("Source/Profiler.h", [
+            ("#pragma once\n", COUNTERS),
             ("#ifndef NDEBUG\n\tstd::thread::id m_workThreadId;\n#endif\n", "\tstd::thread::id m_workThreadId;\n"),
         ])
         patch("Source/Profiler.cpp", [
@@ -60,41 +67,56 @@ jobs:
              "void CProfiler::EnterZone(ZoneHandle zoneHandle)\n{\n" + GUARD),
             ("void CProfiler::ExitZone()\n{\n\tCountCurrentZone();", "void CProfiler::ExitZone()\n{\n" + GUARD + "\tCountCurrentZone();"),
         ])
-
-        zone = '{ static auto z = CProfiler::GetInstance().RegisterZone("%s"); CProfilerZone p(z); %s }'
-        INC = '#include "../Profiler.h"'
-        patch("Source/iop/Iop_Cdvdman.cpp", [
-            ('#include "Iop_Cdvdman.h"', '#include "Iop_Cdvdman.h"\n' + INC),
-            ("fileSystem->ReadBlock(startSector + i, buffer);",
-             zone % ("CDVD", "fileSystem->ReadBlock(startSector + i, buffer);")),
-            ("fileSystem->ReadBlock(m_streamPos, m_ram + (bufPtr + (i * 0x800)));",
-             zone % ("CDVD", "fileSystem->ReadBlock(m_streamPos, m_ram + (bufPtr + (i * 0x800)));")),
-        ])
-        patch("Source/iop/Iop_Ioman.cpp", [
-            ('#include "Iop_Ioman.h"', '#include "Iop_Ioman.h"\n' + INC),
-            ("result = static_cast<uint32>(stream->Read(buffer, size));",
-             zone % ("IOMAN_RD", "result = static_cast<uint32>(stream->Read(buffer, size));")),
-        ])
         patch("Source/discimages/ChdImageStream.cpp", [
-            ('#include "ChdImageStream.h"', '#include "ChdImageStream.h"\n' + INC),
+            ('#include "ChdImageStream.h"', '#include "ChdImageStream.h"\n#include "../Profiler.h"'),
             ("FRAMEWORK_MAYBE_UNUSED chd_error error = chd_read(",
              'static auto chdZone = CProfiler::GetInstance().RegisterZone("CHD"); CProfilerZone chdProfilerZone(chdZone); FRAMEWORK_MAYBE_UNUSED chd_error error = chd_read('),
         ])
         patch("Source/ee/EeExecutor.cpp", [
-            ('#include "EeExecutor.h"', '#include "EeExecutor.h"\n' + INC),
+            ('#include "EeExecutor.h"', '#include "EeExecutor.h"\n#include "../Profiler.h"'),
             ("static CEeExecutor* g_eeExecutor = nullptr;\n",
-             "static CEeExecutor* g_eeExecutor = nullptr;\nstatic CProfiler::ZoneHandle g_eeJitZone = 0;\nstatic CProfiler::ZoneHandle g_eeFaultZone = 0;\n"),
+             "static CEeExecutor* g_eeExecutor = nullptr;\nstatic CProfiler::ZoneHandle g_eeJitZone = 0;\n"),
             ("\tm_pageSize = framework_getpagesize();\n}",
              "\tm_pageSize = framework_getpagesize();\n"
              '\tg_eeJitZone = CProfiler::GetInstance().RegisterZone("EE_JIT");\n'
-             '\tg_eeFaultZone = CProfiler::GetInstance().RegisterZone("EE_FAULT");\n'
-             '\tCProfiler::GetInstance().RegisterZone("CDVD");\n'
-             '\tCProfiler::GetInstance().RegisterZone("CHD");\n'
-             '\tCProfiler::GetInstance().RegisterZone("IOMAN_RD");\n}'),
+             '\tCProfiler::GetInstance().RegisterZone("JIT_OPT");\n'
+             '\tCProfiler::GetInstance().RegisterZone("JIT_MEM");\n'
+             '\tCProfiler::GetInstance().RegisterZone("CHD");\n}'),
+            ("\t\t\t\tbasicBlock->SetRecycleCount(std::min<uint32>(RECYCLE_NOLINK_THRESHOLD, recycleCount + 1));\n\t\t\t\treturn basicBlock;",
+             "\t\t\t\tbasicBlock->SetRecycleCount(std::min<uint32>(RECYCLE_NOLINK_THRESHOLD, recycleCount + 1));\n\t\t\t\tg_pcHits++;\n\t\t\t\treturn basicBlock;"),
+            ("\t\t\t\tresult->CopyFunctionFrom(basicBlock);\n\t\t\t\treturn result;",
+             "\t\t\t\tresult->CopyFunctionFrom(basicBlock);\n\t\t\t\tg_pcDups++;\n\t\t\t\treturn result;"),
             ("\tresult->Compile();\n\tif(isCacheableBlock)",
-             "\t{\n\t\tCProfilerZone jitProfilerZone(g_eeJitZone);\n\t\tresult->Compile();\n\t}\n\tif(isCacheableBlock)"),
-            ("\t\tClearActiveBlocksInRange(addr, addr + m_pageSize, true);",
-             "\t\t{\n\t\t\tCProfilerZone faultProfilerZone(g_eeFaultZone);\n\t\t\tClearActiveBlocksInRange(addr, addr + m_pageSize, true);\n\t\t}"),
+             "\t{\n\t\tCProfilerZone jitProfilerZone(g_eeJitZone);\n\t\tresult->Compile();\n\t\tg_pcCompiled++;\n\t\tg_pcGuestInsns += ((end - start) / 4) + 1;\n\t}\n\tif(isCacheableBlock)"),
+            ("\tuint32 rangeSize = end - start;\n\tSetMemoryProtected(m_ram + start, rangeSize, false);",
+             "\tuint32 rangeSize = end - start;\n\tg_pcInvCalls++;\n\tg_pcInvBytes += rangeSize;\n\tSetMemoryProtected(m_ram + start, rangeSize, false);"),
+        ])
+        patch("Source/BasicBlock.cpp", [
+            ('#include "BasicBlock.h"', '#include "BasicBlock.h"\n#include "Profiler.h"'),
+            ("\t\tjitter->End();\n\t}\n\n\tm_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());",
+             "\t\t{\n\t\t\tstatic auto optZone = CProfiler::GetInstance().RegisterZone(\"JIT_OPT\");\n\t\t\tCProfilerZone optProfilerZone(optZone);\n\t\t\tjitter->End();\n\t\t}\n\t}\n\n\t{\n\t\tstatic auto memZone = CProfiler::GetInstance().RegisterZone(\"JIT_MEM\");\n\t\tCProfilerZone memProfilerZone(memZone);\n\t\tm_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());\n\t}"),
+        ])
+        patch("Source/GenericMipsExecutor.h", [
+            ('#include "BasicBlock.h"', '#include "BasicBlock.h"\n#include "Profiler.h"\n#include <type_traits>'),
+            ("\t\t\tauto block = m_blockLookup.FindBlockAt(address);\n\t\t\tblock->Execute();\n\t\t}\n\t\tm_context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;",
+             "\t\t\tauto block = m_blockLookup.FindBlockAt(address);\n"
+             "\t\t\tif constexpr(std::is_same<BlockLookupType, BlockLookupTwoWay>::value) { g_pcDispatches++; }\n"
+             "\t\t\tblock->Execute();\n\t\t}\n"
+             "\t\tif constexpr(std::is_same<BlockLookupType, BlockLookupTwoWay>::value)\n"
+             "\t\t{\n"
+             "\t\t\tg_pcExecCalls++;\n"
+             "\t\t\tlong long consumed = static_cast<long long>(cycles) - static_cast<long long>(m_context.m_State.cycleQuota);\n"
+             "\t\t\tif(consumed > 0) g_pcCycles += static_cast<unsigned long long>(consumed);\n"
+             "\t\t}\n"
+             "\t\tm_context.m_State.nHasException &= ~MIPS_EXCEPTION_STATUS_QUOTADONE;"),
+        ])
+        patch("Source/ui_shared/StatsManager.cpp", [
+            ('#include "StatsManager.h"', '#include "StatsManager.h"\n#include "../Profiler.h"'),
+            ('result += string_format("IOP Usage: %6.2f%%\\r\\n", iopUsageRatio);',
+             'result += string_format("IOP Usage: %6.2f%%\\r\\n", iopUsageRatio);\n'
+             '\t\tresult += string_format("JIT cmp=%llu hit=%llu dup=%llu gi=%llu\\r\\n", g_pcCompiled, g_pcHits, g_pcDups, g_pcGuestInsns);\n'
+             '\t\tresult += string_format("INV n=%llu kb=%llu\\r\\n", g_pcInvCalls, g_pcInvBytes / 1024);\n'
+             '\t\tresult += string_format("EXE call=%llu dsp=%llu cyc=%llu\\r\\n", g_pcExecCalls, g_pcDispatches, g_pcCycles);'),
         ])
         patch("build_android/src/main/res/layout/emulator.xml", [
             ('android:typeface="monospace"', 'android:typeface="monospace"\n\t\t\t\tandroid:textSize="9sp"'),
